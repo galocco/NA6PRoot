@@ -167,6 +167,12 @@ MatBudget Propagator::getMeanMaterialBudgetFromGeom(const T* startF, const T* en
 
 bool Propagator::propagateToZ(NA6PTrackParCov& track, float zToGo, const Propagator::PropOpt& opt) const
 {
+  return propagateToZ(track, zToGo, opt, nullptr);
+}
+
+bool Propagator::propagateToZ(NA6PTrackParCov& track, float zToGo, const Propagator::PropOpt& opt,
+                              const NA6PTrackParCov::LossComponent* loss) const
+{
   //----------------------------------------------------------------
   //
   // Propagates the track to the plane at z (cm)
@@ -185,12 +191,12 @@ bool Propagator::propagateToZ(NA6PTrackParCov& track, float zToGo, const Propaga
     }
     auto z = track.getZ() + step;
     auto xyz0 = linRef.getXYZ();
-    auto correct = [&track, &linRef, &xyz0, dir, matCorr = opt.matCorr, this]() {
+    auto correct = [&track, &linRef, &xyz0, dir, loss, matCorr = opt.matCorr, this]() {
       bool res = true;
       if (matCorr != MatCorrType::USEMatCorrNONE) {
         auto xyz1 = linRef.getXYZ();
         auto mb = this->getMeanMaterial(xyz0, xyz1);
-        if (!track.correctForMaterial(mb.meanX2X0, (dir > 0 ? -mb.meanRho : mb.meanRho) * mb.meanL, mb.meanRho, mb.meanZ, mb.meanZ2A, linRef)) {
+        if (!track.correctForMaterial(mb.meanX2X0, (dir > 0 ? -mb.meanRho : mb.meanRho) * mb.meanL, mb.meanRho, mb.meanZ, mb.meanZ2A, linRef, false, loss)) {
           res = false;
         }
       }

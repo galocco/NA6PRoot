@@ -1,6 +1,8 @@
 // NA6PCCopyright
 
 #include "NA6PMatching.h"
+#include "MuonGSFMatching.h"
+#include <optional>
 #include "NA6PLayoutParam.h"
 #include <TFile.h>
 #include <TTree.h>
@@ -36,6 +38,24 @@ bool NA6PMatching::initMatching()
   mRecoParam = &NA6PRecoParam::Instance();
   if (!(mRecoParam->mtMaxMatchesPerTrack > 0)) {
     LOGP(fatal, "mtMaxMatchesPerTrack must be positive, {} was provided", mRecoParam->mtMaxMatchesPerTrack);
+  }
+  if (mRecoParam->mtUseGSF && mRecoParam->mtGSFPlugMode) {
+    const auto& cfg = *mRecoParam;
+    const int n = cfg.mtGSFPlugMaxComponents;
+    if (cfg.mtGSFPlugMode < 1 || cfg.mtGSFPlugMode > 3 || n < 2 || n > na6p::gsf::MaxBranches ||
+        !(cfg.mtGSFPlugMinWeight >= 0.f && cfg.mtGSFPlugMinWeight < 1.f / n) ||
+        !(cfg.mtGSFPlugNSigma > 0.f && std::isfinite(cfg.mtGSFPlugNSigma))) {
+      LOGP(fatal, "Invalid plug GSF settings. Use mode 1–3, 2–4 branches, 0 <= weight < 1/N and a positive finite boundary window");
+    }
+    if (cfg.mtDoOutwardInwardFit || cfg.mtUseLinRefInw) {
+      LOGP(fatal, "Plug GSF requires an inward-only refit with independently propagated branch states");
+    }
+  } else if (mRecoParam->mtUseGSF) {
+    const int n = mRecoParam->mtGSFNComponents;
+    const float w = mRecoParam->mtGSFMinWeight;
+    if (n < 1 || n > 3 || !(w >= 0.f && w < 1.f / n)) {
+      LOGP(fatal, "GSF requires 1 to 3 components and 0 <= mtGSFMinWeight < 1/N");
+    }
   }
   mTrackFitter = std::make_unique<NA6PFastTrackFitter>();
   mTrackFitter->enableMaterialCorrections();
@@ -139,34 +159,70 @@ void NA6PMatching::addClustersToFitter(const NA6PTrack& trk, const auto* clusPtr
 
 void NA6PMatching::buildMatchingCandidates(int iMS)
 {
-  // find at most mtMaxMatchesPerTrack best matches for given MS track
-  const auto& msTrack = (*hMuonSpecTrackPtr)[mSelIDMS[iMS]];
-  const float curv = msTrack.getQ2Pxz();
-  const float err = std::sqrt(msTrack.getSigmaQ2Pxz2() + mRecoParam->mtPrelDiffMargin2[4]) * mRecoParam->mtPrelCurveNSigma;
-  auto lower = std::partition_point(mSelIDVT.begin(), mSelIDVT.end(), [&](size_t id) { return (*hVerTelTrackPtr)[id].getOuterParam().getQ2Pxz() < curv - err; });
-  auto upper = std::partition_point(lower, mSelIDVT.end(), [&](size_t id) { return (*hVerTelTrackPtr)[id].getOuterParam().getQ2Pxz() < curv + err; });
+  // Propagate each MS hypothesis once, before applying any VT compatibility cut.
+  const auto& input = (*hMuonSpecTrackPtr)[mSelIDMS[iMS]];
+  std::optional<na6p::gsf::Prediction> prediction;
+  if (na6p::gsf::useMatching(*mRecoParam)) {
+    if (!input.isValid() || (!mRecoParam->mtDoOutwardInwardFit && !input.getOuterParam().isValid())) {
+      return;
+    }
+    prediction.emplace(input, mTrackFitter->getPropOpt(), *mRecoParam);
+    if (!prediction->size) {
+      return;
+    }
+  }
+  const int count = prediction ? prediction->size : 1;
+  auto state = [&](int i) -> const NA6PTrackParCov& {
+    return prediction ? prediction->branches[i].state : static_cast<const NA6PTrackParCov&>(input);
+  };
+  // Search the envelope once. A VT track compatible with several components
+  // must still consume just one slot in the per-MS candidate list.
+  float low[na6p::gsf::MaxBranches], high[na6p::gsf::MaxBranches];
+  for (int k = 0; k < count; ++k) {
+    const auto& ms = state(k);
+    const float err = std::sqrt(ms.getSigmaQ2Pxz2() + mRecoParam->mtPrelDiffMargin2[4]) * mRecoParam->mtPrelCurveNSigma;
+    low[k] = ms.getQ2Pxz() - err;
+    high[k] = ms.getQ2Pxz() + err;
+  }
+  const float minCurv = *std::min_element(low, low + count);
+  const float maxCurv = *std::max_element(high, high + count);
+  auto lower = std::partition_point(mSelIDVT.begin(), mSelIDVT.end(), [&](size_t id) { return (*hVerTelTrackPtr)[id].getOuterParam().getQ2Pxz() < minCurv; });
+  auto upper = std::partition_point(lower, mSelIDVT.end(), [&](size_t id) { return (*hVerTelTrackPtr)[id].getOuterParam().getQ2Pxz() < maxCurv; });
 
   const size_t firstCandidate = mMatchRecords.size();
   size_t idWorst = firstCandidate;
   int nCand = 0;
   for (auto it = lower; it != upper; ++it) {
     const auto& vtTrackOut = (*hVerTelTrackPtr)[*it].getOuterParam();
-    // crude check in diagonals only, over mNDOF params (4 if B=0, where q/p is not measured)
-    float chi2Crude = 0.f, chi2Match = 0.f;
-    std::array<float, 5> nsig2 = {};
-    for (int i = 0; i < mNDOF; i++) {
-      auto dif = msTrack.getParam(i) - vtTrackOut.getParam(i);
-      nsig2[i] = dif * dif / (msTrack.getCovMatElem(i, i) + vtTrackOut.getCovMatElem(i, i) + mRecoParam->mtPrelDiffMargin2[i]);
-      if (nsig2[i] > mRecoParam->mtNSigma2Crude[i]) {
-        chi2Crude = mRecoParam->mtMaxChi2Crude + 1.f;
+    float chi2Crude = 0.f;
+    std::array<float, 5> nsig2{};
+    int branch = 0;
+    for (; branch < count; ++branch) {
+      if (vtTrackOut.getQ2Pxz() < low[branch] || vtTrackOut.getQ2Pxz() >= high[branch]) {
+        continue;
+      }
+      const auto& ms = state(branch);
+      chi2Crude = 0.f;
+      for (int i = 0; i < mNDOF; ++i) {
+        const auto dif = ms.getParam(i) - vtTrackOut.getParam(i);
+        nsig2[i] = dif * dif / (ms.getCovMatElem(i, i) + vtTrackOut.getCovMatElem(i, i) + mRecoParam->mtPrelDiffMargin2[i]);
+        if (nsig2[i] > mRecoParam->mtNSigma2Crude[i]) {
+          chi2Crude = mRecoParam->mtMaxChi2Crude + 1.f;
+          break;
+        }
+        chi2Crude += nsig2[i];
+      }
+      if (chi2Crude <= mRecoParam->mtMaxChi2Crude) {
         break;
       }
-      chi2Crude += nsig2[i];
     }
-    if (chi2Crude > mRecoParam->mtMaxChi2Crude) { // failed crude check: skip the candidate, the full chi2 is calculated only for the survivors
+    if (branch == count) {
       continue;
     }
-    chi2Match = msTrack.getPredictedChi2(vtTrackOut);
+    // The prefilter only gates the pair. Marginalize over all surviving MS
+    // hypotheses, retaining their priors even when only one passed the gate.
+    const auto& msTrack = state(branch);
+    const float chi2Match = prediction ? prediction->score(vtTrackOut) : msTrack.getPredictedChi2(vtTrackOut);
     if (chi2Match < mRecoParam->mtMaxChi2Match) {
       if (nCand < mRecoParam->mtMaxMatchesPerTrack) {
         mMatchRecords.emplace_back(MatchRecord{.vtID = int(std::distance(mSelIDVT.begin(), it)), .msID = iMS, .chi2Match = chi2Match});
@@ -244,6 +300,9 @@ bool NA6PMatching::fitAndStoreMatchedTrack(int vtIdx, int msIdx, float chi2Match
 {
   const NA6PTrack& vtTrk = (*hVerTelTrackPtr)[vtIdx];
   const NA6PTrack& msTrk = (*hMuonSpecTrackPtr)[msIdx];
+  if (!mRecoParam->mtDoOutwardInwardFit && !msTrk.getOuterParam().isValid()) {
+    return false;
+  }
   mTrackFitter->cleanupAndStartFit();
   const auto& layout = NA6PLayoutParam::Instance();
   const int firstMID = layout.nVerTelPlanes + layout.nMSPlanes - 2;
@@ -253,11 +312,19 @@ bool NA6PMatching::fitAndStoreMatchedTrack(int vtIdx, int msIdx, float chi2Match
   auto& matchedTrack = mMatchedTracks.emplace_back();
   mTrackFitter->setMaxChi2Cl(mRecoParam->mtMaxChi2TrCl); // RSTODO make this general init
   int ndf = std::max(1, mTrackFitter->getNumberOfClusters() * 2 - mNDOF);
+  auto refit = [&](int dir, bool useLinRef) {
+    if (mRecoParam->mtUseGSF) {
+      return mTrackFitter->fitMuonGSF(matchedTrack, dir, useLinRef, layout.nVerTelPlanes,
+                                     mRecoParam->mtGSFNComponents, mRecoParam->mtGSFMinWeight,
+                                     mRecoParam->mtGSFPlugMode ? mRecoParam : nullptr);
+    }
+    return mTrackFitter->fitSeed(matchedTrack, true, dir, useLinRef);
+  };
   float chi2Out = -1.f, chi2Inw = -1.f;
   if (mRecoParam->mtDoOutwardInwardFit) {
     ((NA6PTrackParCov&)matchedTrack) = vtTrk;
     matchedTrack.setPID(PID::Muon);
-    chi2Out = mTrackFitter->fitSeedOutward(matchedTrack, true, mRecoParam->mtUseLinRefOut);
+    chi2Out = refit(1, mRecoParam->mtUseLinRefOut);
     if (chi2Out < 0 || chi2Out >= mRecoParam->mtMaxChi2NormRefit * ndf) {
       LOGP(warn, "Forward fit of matched track failed, skipping (MCTruth: VTID:{} MSID:{})", (*hVerTelTrkMCLabelsPtr)[vtIdx].asString(), (*hMuonSpecTrkMCLabelsPtr)[msIdx].asString());
       mMatchedTracks.pop_back();
@@ -267,7 +334,7 @@ bool NA6PMatching::fitAndStoreMatchedTrack(int vtIdx, int msIdx, float chi2Match
     ((NA6PTrackParCov&)matchedTrack) = msTrk.getOuterParam();
     matchedTrack.setPID(PID::Muon);
   }
-  chi2Inw = mTrackFitter->fitSeedInward(matchedTrack, true, mRecoParam->mtUseLinRefInw);
+  chi2Inw = refit(-1, mRecoParam->mtUseLinRefInw);
   if (chi2Inw < 0 || chi2Inw >= mRecoParam->mtMaxChi2NormRefit * ndf) {
     LOGP(warn, "Inward fit of matched track failed, skipping (MCTruth: VTID:{} MSID:{})", (*hVerTelTrkMCLabelsPtr)[vtIdx].asString(), (*hMuonSpecTrkMCLabelsPtr)[msIdx].asString());
     mMatchedTracks.pop_back();
@@ -328,7 +395,9 @@ void NA6PMatching::runDataMatching()
   mMatchRecords.clear();
 
   propToZMatching(*hVerTelTrackPtr, mRecoParam->mtZMatching, true);
-  propToZMatching(*hMuonSpecTrackPtr, mRecoParam->mtZMatching, false);
+  if (!na6p::gsf::useMatching(*mRecoParam)) {
+    propToZMatching(*hMuonSpecTrackPtr, mRecoParam->mtZMatching, false);
+  }
   prefilterTracks();
 
   for (int iMS = 0; iMS < (int)mSelIDMS.size(); iMS++) { // build matching candidates for each muon

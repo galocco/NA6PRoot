@@ -30,6 +30,7 @@
 class TGeoManager;
 class NA6PTrack;
 class NA6PVertex;
+struct NA6PRecoParam;
 
 class NA6PFastTrackFitter
 {
@@ -104,6 +105,9 @@ class NA6PFastTrackFitter
   float fitSeedInward(NA6PTrackParCov& seed, bool resetCovMat = true, bool useLinRef = false) { return fitSeed(seed, resetCovMat, -1, useLinRef); }
   float fitSeedOutward(NA6PTrackParCov& seed, bool resetCovMat = true, bool useLinRef = false) { return fitSeed(seed, resetCovMat, 1, useLinRef); }
 
+  // Matched muons only. Reset at the first cluster and split once at the VT/MS boundary.
+  float fitMuonGSF(NA6PTrackParCov& seed, int dir, bool useLinRef, int firstMS, int count, float minWeight,
+                   const NA6PRecoParam* plug = nullptr);
   void addClustersToTrack(NA6PTrack& track);
 
   //  bool fitTrackPoints(NA6PTrack& trackToFit, int dir = -1, const NA6PTrackParCov* seed = nullptr);

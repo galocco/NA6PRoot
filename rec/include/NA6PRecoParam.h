@@ -60,7 +60,7 @@ struct NA6PRecoParam : public na6p::conf::ConfigurableParamHelper<NA6PRecoParam>
   float vtMaxChi2ndfTracksCA[MaxIterationsTrackerCA] = {5., 5., 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0};
   int vtMinNClusTracksCA[MaxIterationsTrackerCA] = {5, 3, 0, 0, 0, 0, 0, 0, 0, 0};
   // MuonSpec CA tracker
-  int msNLayers = 6;
+  int msNLayers = 4;
   bool msDoTrackMSTrackletMIDMatching = false;
   bool msDoRefitMSTrackletMID = false;
   float msMaxDistTrackMSTrackletMID = 7.5f;
@@ -81,16 +81,24 @@ struct NA6PRecoParam : public na6p::conf::ConfigurableParamHelper<NA6PRecoParam>
   float msMaxChi2TrClCellsCA[MaxIterationsTrackerCA] = {10., 20., 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0};
   float msMaxChi2ndfCellsCA[MaxIterationsTrackerCA] = {10., 20., 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0};
   float msMaxChi2ndfTracksCA[MaxIterationsTrackerCA] = {5., 5., 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0, 999.0};
-  int msMinNClusTracksCA[MaxIterationsTrackerCA] = {6, 6, 0, 0, 0, 0, 0, 0, 0};
+  int msMinNClusTracksCA[MaxIterationsTrackerCA] = {4, 4, 0, 0, 0, 0, 0, 0, 0};
   bool msDoConstrainedTrack = false;
   float msMaxChi2VertexConstrain = 30.;
 
   // Matching parameters
-  bool mtDoOutwardInwardFit = true;
+  bool mtDoOutwardInwardFit = false;
+  bool mtUseGSF = false;
+  bool mtGSFMatching = true; // when GSF is enabled, split before VT candidate search
+  int mtGSFPlugMode = 0; // 0 energy loss, 1 plug mixture, 2 moment matched, 3 radial loss variance
+  int mtGSFPlugMaxComponents = 4;
+  float mtGSFPlugNSigma = 3.f;
+  float mtGSFPlugMinWeight = 0.005f;
+  int mtGSFNComponents = 3;
+  float mtGSFMinWeight = 1.e-5f;
   bool mtPropagateMatchedTracksToPV = true;
   float mtZMatching = 40;
   int mtMinVTHits = 5;
-  int mtMinMSHits = 6;
+  int mtMinMSHits = 4;
   int mtMaxMatchesPerTrack = 15;
   float mtMaxChi2TrCl = 12.;
   float mtPrelCurveNSigma = 16.f;

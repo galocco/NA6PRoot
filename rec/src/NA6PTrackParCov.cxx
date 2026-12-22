@@ -728,6 +728,15 @@ bool NA6PTrackParCov::correctForMaterial(float x2x0, float xrho, float density, 
 
 bool NA6PTrackParCov::correctForMaterial(float x2x0, float xrho, float density, float atomicZ, float zOverA, NA6PTrackPar& linRef, bool anglecorr)
 {
+  return correctForMaterial(x2x0, xrho, density, atomicZ, zOverA, linRef, anglecorr, nullptr);
+}
+
+bool NA6PTrackParCov::correctForMaterial(float x2x0, float xrho, float density, float atomicZ, float zOverA,
+                                        NA6PTrackPar& linRef, bool anglecorr, const LossComponent* loss)
+{
+  if (loss && (!(loss->scale > 0.) || !(loss->noise >= 0.) || !std::isfinite(loss->scale) || !std::isfinite(loss->noise))) {
+    return false;
+  }
   //------------------------------------------------------------------
   // This function corrects the track parameters for the crossed material.
   // "x2x0"   - X/X0, the thickness in units of the radiation length.
@@ -755,6 +764,7 @@ bool NA6PTrackParCov::correctForMaterial(float x2x0, float xrho, float density, 
   int charge2 = charge * charge;
   float p = linRef.getP(), p0 = p, p02 = p * p, e2 = p02 + getPID().getMass2(), massInv = 1. / m, bg = p * massInv, dETot = 0.;
   float e = std::sqrt(e2), e0 = e;
+  double nominalLoss = 0.;
   if (m > 0 && xrho != 0.f) {
     float mI = (atomicZ < 13.f) ? (12.f * atomicZ + 7.f) * 1.e-9f : (9.76f * atomicZ + 58.8f * std::pow(atomicZ, -0.19f)) * 1.e-9f;
     float ekin = e - m, dedx = BetheBlochSolid(bg, density, 0.2, 3, mI, zOverA);
@@ -763,6 +773,9 @@ bool NA6PTrackParCov::correctForMaterial(float x2x0, float xrho, float density, 
 #endif
     if (charge2 != 1) {
       dedx *= charge2;
+    }
+    if (loss) {
+      xrho *= loss->scale; // scattering still uses the original radiation thickness
     }
     float dE = dedx * xrho;
     int na = 1 + int(std::abs(dE) / ekin * ELoss2EKinThreshInv);
@@ -789,6 +802,9 @@ bool NA6PTrackParCov::correctForMaterial(float x2x0, float xrho, float density, 
         dE *= corrC;
       }
 #endif
+      if (loss) {
+        nominalLoss += std::abs(dE) / loss->scale;
+      }
       e += dE;
       if (e > m) { // stopped
         p = std::sqrt(e * e - getPID().getMass2());
@@ -838,6 +854,32 @@ bool NA6PTrackParCov::correctForMaterial(float x2x0, float xrho, float density, 
     cC33 = t2c2I * cst2I;
     cC43 = t2c2I * fp34;
     cC44 = theta2 * fp34 * fp34;
+  }
+
+  if (loss) {
+    // At fixed step loss, u' = u p/p', p = sqrt(1+ty^2)/abs(u).
+    // Only the last row of the Jacobian differs from the identity.
+    const double ratio = double(p0) / p;
+    const double u = linRef.getQ2Pxz(), ty = linRef.getTy();
+    const double next = ratio * u;
+    const double du = ratio * ratio * ratio * e / e0;
+    const double dt = (next - du * u) * ty / (1. + ty * ty);
+    const double de = next * e / (double(p) * p);
+    const double variance = du * du * fC44 + 2. * du * dt * fC43 + dt * dt * fC33;
+    for (int j = 0; j < 4; ++j) {
+      setCovMatElem(4, j, du * getCovMatElem(4, j) + dt * getCovMatElem(3, j));
+    }
+    fC44 = variance + de * de * loss->noise * loss->noise * nominalLoss;
+    // Apply the same transform to the angular process noise.
+    fC22 += cC22;
+    fC33 += cC33;
+    fC43 += du * cC43 + dt * cC33;
+    fC44 += du * du * cC44 + 2. * du * dt * cC43 + dt * dt * cC33;
+    const double updated = next + du * (getQ2Pxz() - u) + dt * (getTy() - ty);
+    linRef.setQ2Pxz(next);
+    setQ2Pxz(updated);
+    checkCovariance();
+    return std::isfinite(updated) && updated * u > 0.;
   }
 
   // the energy loss correction contribution to cov.matrix: approximate energy loss fluctuation (M.Ivanov)

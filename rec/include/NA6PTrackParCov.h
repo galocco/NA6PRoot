@@ -139,9 +139,16 @@ class NA6PTrackParCov : public NA6PTrackPar
   bool update(const NA6PTrackParCov& rhs);
 
   bool correctForMaterial(float x2x0, float xrho, float density, float atomicZ, float zOverA, bool anglecorr = false);
+  struct LossComponent {
+    double scale; // mean loss relative to Bethe-Bloch
+    double noise; // sigma(E) / sqrt(abs(nominal loss)), sqrt(GeV)
+  };
   bool correctForMaterial(float x2x0, float xrho, float density, float atomicZ, float zOverA, NA6PTrackPar& linRef, bool anglecorr = false);
+  bool correctForMaterial(float x2x0, float xrho, float density, float atomicZ, float zOverA,
+                          NA6PTrackPar& linRef, bool anglecorr, const LossComponent* loss);
 
   void resetCovariance(float s2 = MaxErrSelRescale);
+  bool hasPositiveCovariance() { return isCovariancePositiveDefinite(mC); }
   void checkCovariance();
   std::string asString() const;
   void printCorr() const;

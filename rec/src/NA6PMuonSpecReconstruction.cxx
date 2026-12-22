@@ -26,17 +26,18 @@ bool NA6PMuonSpecReconstruction::initTracker()
   mMSTracker = std::make_unique<NA6PTrackerCA>();
   mMSTracker->configureFromRecoParamMS();
   const auto& param = NA6PRecoParam::Instance();
-  if (param.msDoTrackMSTrackletMIDMatching) {
-    mMSTracker->setNLayers(4);
+  const auto& layout = NA6PLayoutParam::Instance();
+  const int firstMIDPlane = layout.nMSPlanes - 2;
+  // The MS-only fit also needs a valid seed for inward VT-MS matching.
+  if (param.msDoTrackMSTrackletMIDMatching || param.msNLayers == firstMIDPlane) {
+    mMSTracker->setNLayers(firstMIDPlane);
     mMSTracker->setStartLayer(param.vtNLayers);
     for (int j = 0; j < mMSTracker->getNIterations(); ++j) {
-      if (mMSTracker->getMinimumNumberOfClusters(j) > 4) {
-        mMSTracker->setMinimumNumberOfClusters(j, 4);
+      if (mMSTracker->getMinimumNumberOfClusters(j) > firstMIDPlane) {
+        mMSTracker->setMinimumNumberOfClusters(j, firstMIDPlane);
       }
     }
     mMSTracker->setDoOutwardPropagation(true);
-    const auto& layout = NA6PLayoutParam::Instance();
-    const int firstMIDPlane = layout.nMSPlanes - 2;
     mMSTracker->setZForOutwardPropagation(layout.shiftMS[2] + layout.posMSPlaneZ[firstMIDPlane - 1]);
   }
   createTracksOutput();
@@ -211,8 +212,9 @@ void NA6PMuonSpecReconstruction::runTracking()
   mMSTracker->findTracks(getClusters(), mPrimaryVertex);
   if (param.msDoTrackMSTrackletMIDMatching == false) {
     mTracks = mMSTracker->getTracks();
+    const bool msOnly = param.msNLayers == NA6PLayoutParam::Instance().nMSPlanes - 2;
     for (auto& t : mTracks) {
-      t.setStatusMS(NA6PTrack::kFullMSMID);
+      t.setStatusMS(msOnly ? NA6PTrack::kMSNotMatchedToMID : NA6PTrack::kFullMSMID);
     }
   } else {
     runMSTrackMIDTrackletMatching();

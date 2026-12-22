@@ -51,6 +51,8 @@ class Propagator
   bool propagateToZ(NA6PTrackParCov& track, float z) const;
   bool propagateToZ(NA6PTrackPar& track, float z) const;
   bool propagateToZ(NA6PTrackParCov& track, float z, const PropOpt& opt) const;
+  bool propagateToZ(NA6PTrackParCov& track, float z, const PropOpt& opt,
+                    const NA6PTrackParCov::LossComponent* loss) const;
   bool propagateToZ(NA6PTrackPar& track, float z, const PropOpt& opt) const;
 
   template <class T>
