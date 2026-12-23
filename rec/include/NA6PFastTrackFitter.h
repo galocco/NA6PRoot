@@ -17,6 +17,7 @@
 
 // #define _LOG_MC_TRUTH_MODE_
 
+#include <array>
 #include <string>
 #include <utility>
 #include <Rtypes.h>
@@ -30,6 +31,26 @@
 class TGeoManager;
 class NA6PTrack;
 class NA6PVertex;
+namespace na6p::gsf
+{
+constexpr int MaxBranches = 4;
+
+struct GSFComponent {
+  NA6PTrackParCov state;
+  double weight = 1.;
+};
+
+struct GSFMixture {
+  std::array<GSFComponent, MaxBranches> data;
+  int size = 0;
+};
+
+// Condition on the tangent plane of the cylinder at the projected position.
+// The two conditional moments are expressed at the original state Z.
+bool splitRadial(const GSFComponent& parent, double dz, double radius, double window, double minWeight,
+                 GSFComponent& inside, GSFComponent& outside);
+GSFComponent merge(const GSFComponent& a, const GSFComponent& b);
+} // namespace na6p::gsf
 
 class NA6PFastTrackFitter
 {
@@ -104,6 +125,10 @@ class NA6PFastTrackFitter
   float fitSeedInward(NA6PTrackParCov& seed, bool resetCovMat = true, bool useLinRef = false) { return fitSeed(seed, resetCovMat, -1, useLinRef); }
   float fitSeedOutward(NA6PTrackParCov& seed, bool resetCovMat = true, bool useLinRef = false) { return fitSeed(seed, resetCovMat, 1, useLinRef); }
 
+  na6p::gsf::GSFMixture propagateGSF(const NA6PTrackParCov& seed, float targetZ) const;
+  static float getPredictedChi2GSF(const na6p::gsf::GSFMixture& mixture, const NA6PTrackParCov& track);
+  // Reset at the outermost cluster and branch during transport across the absorber.
+  float fitSeedInwardGSF(NA6PTrackParCov& seed, int firstLayerAfterAbsorber);
   void addClustersToTrack(NA6PTrack& track);
 
   //  bool fitTrackPoints(NA6PTrack& trackToFit, int dir = -1, const NA6PTrackParCov* seed = nullptr);

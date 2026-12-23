@@ -9,6 +9,11 @@
 #include "MagneticField.h"
 #include "NA6PPhysConst.h"
 #include "NA6PFastTrackFitter.h"
+#include "NA6PLayoutParam.h"
+#include "NA6PRecoParam.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include "NA6PVerTelCluster.h"
 #include "NA6PMuonSpecCluster.h"
 #include "NA6PLine.h"
@@ -338,4 +343,470 @@ std::string NA6PFastTrackFitter::clusterLabelsAsString(const NA6PBaseCluster& cl
     }
   }
   return allLabels;
+}
+
+namespace na6p::gsf
+{
+namespace
+{
+using State = NA6PTrackParCov;
+
+bool physical(const State& t)
+{
+  return std::abs(t.getTx()) < 1.f && std::isfinite(t.getTy()) &&
+         std::isfinite(t.getQ2Pxz()) && t.getQ2Pxz() != 0.f;
+}
+
+// Gradient of radius after a short straight extrapolation to a slice centre.
+// The actual propagation through the slice uses the full field and TGeo.
+double radialProjection(const State& t, double dz, double& r, double* v)
+{
+  const double inv = 1. / t.getCosPsi(), tx = t.getTx(), ty = t.getTy();
+  const double x = t.getX() + dz * tx * inv;
+  const double y = t.getY() + dz * ty * inv;
+  r = std::hypot(x, y);
+  if (!(r > 1.e-8)) {
+    return 0.;
+  }
+  const double h[4] = {x / r, y / r, dz * (x + y * tx * ty) * inv * inv * inv / r, dz * y * inv / r};
+  double variance = 0.;
+  for (int i = 0; i < 5; ++i) {
+    v[i] = 0.;
+    for (int j = 0; j < 4; ++j) {
+      v[i] += t.getCovMatElem(i, j) * h[j];
+    }
+    if (i < 4) {
+      variance += v[i] * h[i];
+    }
+  }
+  return std::sqrt(std::max(0., variance));
+}
+
+using Buffer = std::array<GSFComponent, 2 * MaxBranches>;
+
+// Merge the pair with the smallest weighted separation in diagonal units.
+// Only the choice of pair uses the diagonal approximation.
+void reduce(Buffer& paths, int& n, int limit)
+{
+  while (n > limit) {
+    int a = 0, b = 1;
+    double best = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < n; ++i) {
+      for (int j = i + 1; j < n; ++j) {
+        const auto& u = paths[i];
+        const auto& v = paths[j];
+        double d2 = 0.;
+        for (int k = 0; k < 5; ++k) {
+          const double d = double(u.state.getParam(k)) - v.state.getParam(k);
+          const double variance = u.state.getCovMatElem(k, k) + v.state.getCovMatElem(k, k);
+          d2 += d * d / std::max(variance, 1.e-20);
+        }
+        d2 *= u.weight * v.weight / (u.weight + v.weight);
+        if (d2 < best) {
+          best = d2;
+          a = i;
+          b = j;
+        }
+      }
+    }
+    paths[a] = merge(paths[a], paths[b]);
+    paths[b] = paths[--n];
+  }
+}
+
+bool advance(GSFComponent& p, float z, const Propagator::PropOpt& opt)
+{
+  return Propagator::Instance()->propagateToZ(p.state, z, opt) && physical(p.state);
+}
+
+bool valid(State& state)
+{
+  for (auto v : state.getParam()) {
+    if (!std::isfinite(v)) {
+      return false;
+    }
+  }
+  for (auto v : state.getCov()) {
+    if (!std::isfinite(v)) {
+      return false;
+    }
+  }
+  return std::abs(state.getTx()) < 1.f && state.getQ2Pxz() != 0.f && state.hasPositiveCovariance();
+}
+} // namespace
+
+bool splitRadial(const GSFComponent& parent, double dz, double radius, double window, double minWeight,
+                 GSFComponent& inside, GSFComponent& outside)
+{
+  const auto& t = parent.state;
+  double r, v[5];
+  const double sigma = radialProjection(t, dz, r, v);
+  if (!(sigma > 0.) || std::abs(r - radius) > window * sigma) {
+    return false;
+  }
+  const double d = (r - radius) / sigma;
+  const double pin = .5 * std::erfc(d / std::sqrt(2.));
+  const double pout = .5 * std::erfc(-d / std::sqrt(2.));
+  if (parent.weight * std::min(pin, pout) < std::max(minWeight, 1.e-12)) {
+    return false; // keep the entire parent, including its covariance
+  }
+  const double density = .3989422804014327 * std::exp(-.5 * d * d);
+  for (auto& x : v) {
+    x /= sigma;
+  }
+  auto condition = [&](GSFComponent& child, double probability, double shift) {
+    child = parent;
+    child.weight *= probability;
+    const double reduction = shift * (shift + d);
+    for (int i = 0; i < 5; ++i) {
+      child.state.setParam(i, t.getParam(i) + shift * v[i]);
+      for (int j = 0; j <= i; ++j) {
+        child.state.setCovMatElem(i, j, t.getCovMatElem(i, j) - reduction * v[i] * v[j]);
+      }
+    }
+    return physical(child.state) && child.state.getQ2Pxz() * t.getQ2Pxz() > 0.f &&
+           child.state.hasPositiveCovariance();
+  };
+  return condition(inside, pin, -density / pin) && condition(outside, pout, density / pout);
+}
+
+GSFComponent merge(const GSFComponent& a, const GSFComponent& b)
+{
+  GSFComponent result = a;
+  result.weight += b.weight;
+  const double w = b.weight / result.weight;
+  double diff[5];
+  for (int i = 0; i < 5; ++i) {
+    diff[i] = double(b.state.getParam(i)) - a.state.getParam(i);
+    result.state.setParam(i, a.state.getParam(i) + w * diff[i]);
+    for (int j = 0; j <= i; ++j) {
+      result.state.setCovMatElem(i, j, (1. - w) * a.state.getCovMatElem(i, j) + w * b.state.getCovMatElem(i, j) + w * (1. - w) * diff[i] * diff[j]);
+    }
+  }
+  return result;
+}
+
+} // namespace na6p::gsf
+
+na6p::gsf::GSFMixture NA6PFastTrackFitter::propagateGSF(const NA6PTrackParCov& start, float target) const
+{
+  using namespace na6p::gsf;
+  auto opt = mPropOpt;
+  const auto& cfg = NA6PRecoParam::Instance();
+  const auto& layout = NA6PLayoutParam::Instance();
+  const int slices = layout.nAbsorberSlices - layout.nAbsorberSlicesWall;
+  if (!start.isValid() || !physical(start) || !(opt.maxStep > 0.f) || target > start.getZ() ||
+      slices < 0 || slices > NA6PLayoutParam::MaxAbsorberSlices) {
+    return {};
+  }
+  opt.linRef = nullptr;
+  GSFMixture current;
+  current.data[0].state = start;
+  current.size = 1;
+  double rear = layout.posZStartAbsorber;
+  for (int i = 0; i < slices; ++i) {
+    rear += layout.thicknessAbsorber[i];
+  }
+  Buffer next;
+  const int limit = std::clamp(cfg.mtGSFPlugMaxComponents, 2, MaxBranches);
+  const bool useMaterial = opt.matCorr != Propagator::MatCorrType::USEMatCorrNONE;
+  for (int i = slices - 1; useMaterial && i >= 0 && rear > target; --i) {
+    const double front = rear - layout.thicknessAbsorber[i];
+    const double top = std::min(rear, double(start.getZ()));
+    rear = front;
+    if (front >= top || layout.radPlug[i] <= 0.f || layout.medAbsorberPlug[i].empty()) {
+      continue;
+    }
+    const float entry = top, exit = std::max(front, double(target));
+    const double dz = .5 * (exit - entry);
+    int n = 0;
+    for (int j = 0; j < current.size; ++j) {
+      auto& parent = current.data[j];
+      if (!advance(parent, entry, opt)) {
+        continue;
+      }
+      int children = 1;
+      // Try the inner hole as well for an annular plug. Never duplicate a
+      // parent's probability when two boundaries overlap its error envelope.
+      for (double radius : {layout.radPlug[i], layout.radPlugInt[i]}) {
+        if (radius > 0. && splitRadial(parent, dz, radius, cfg.mtGSFPlugNSigma,
+                                       cfg.mtGSFPlugMinWeight, next[n], next[n + 1])) {
+          children = 2;
+          break;
+        }
+      }
+      if (children == 1) {
+        next[n] = parent;
+      }
+      const int first = n;
+      for (int k = first; k < first + children; ++k) {
+        if (advance(next[k], exit, opt)) {
+          if (n != k) {
+            next[n] = next[k];
+          }
+          ++n;
+        }
+      }
+    }
+    if (!n) {
+      return {};
+    }
+    reduce(next, n, limit);
+    current.size = n;
+    for (int j = 0; j < n; ++j) {
+      current.data[j] = next[j];
+    }
+  }
+  double total = 0.;
+  int n = 0;
+  for (int j = 0; j < current.size; ++j) {
+    auto& p = current.data[j];
+    if (advance(p, target, opt) && valid(p.state)) {
+      total += p.weight;
+      if (n != j) {
+        current.data[n] = p;
+      }
+      ++n;
+    }
+  }
+  current.size = n;
+  for (int j = 0; j < n; ++j) {
+    current.data[j].weight /= total;
+  }
+  return current;
+}
+
+namespace
+{
+using State = NA6PTrackParCov;
+
+// Cholesky gives both the whitened residual and the log normalization.
+double logDensity(const State& ms, const State& vt, double& peak)
+{
+  double lower[5][5], residual[5];
+  double value = 0., norm = 0.;
+  for (int i = 0; i < 5; ++i) {
+    double d = double(ms.getParam(i)) - vt.getParam(i);
+    for (int j = 0; j <= i; ++j) {
+      double a = ms.getCovMatElem(i, j) + vt.getCovMatElem(i, j);
+      for (int k = 0; k < j; ++k) {
+        a -= lower[i][k] * lower[j][k];
+      }
+      if (j < i) {
+        lower[i][j] = a / lower[j][j];
+        d -= lower[i][j] * residual[j];
+      } else {
+        if (!(a > 0.)) {
+          return -std::numeric_limits<double>::infinity();
+        }
+        lower[i][i] = std::sqrt(a);
+        residual[i] = d / lower[i][i];
+        norm -= .5 * std::log(a);
+        value -= .5 * residual[i] * residual[i];
+      }
+    }
+  }
+  peak = norm;
+  return value + norm;
+}
+
+double logAdd(double a, double b)
+{
+  return std::max(a, b) + std::log1p(std::exp(-std::abs(a - b)));
+}
+} // namespace
+
+float NA6PFastTrackFitter::getPredictedChi2GSF(const na6p::gsf::GSFMixture& mixture, const State& vt)
+{
+  if (mixture.size == 1) {
+    return mixture.data[0].state.getPredictedChi2(vt);
+  }
+  double logSum = -std::numeric_limits<double>::infinity();
+  double reference = logSum;
+  for (int i = 0; i < mixture.size; ++i) {
+    const auto& b = mixture.data[i];
+    double peak = 0.;
+    const double logPrior = std::log(b.weight);
+    const double term = logPrior + logDensity(b.state, vt, peak);
+    if (std::isfinite(term)) {
+      logSum = logAdd(logSum, term);
+      reference = logAdd(reference, logPrior + peak);
+    }
+  }
+  // Normalize to zero residual so identical paths reproduce the KF chi2.
+  return std::isfinite(logSum) ? 2. * (reference - logSum) : std::numeric_limits<float>::infinity();
+}
+
+namespace
+{
+struct Component {
+  State state;
+  double logWeight = 0.;
+  double weight = 1.;
+  std::array<float, NA6PTrack::kMaxLr> chi2{};
+};
+using Mixture = std::array<Component, na6p::gsf::MaxBranches>;
+
+bool update(Component& c, const NA6PBaseCluster& hit, int index, float limit)
+{
+  auto& t = c.state;
+  const double xx = double(t.getSigmaX2()) + hit.getSigXX();
+  const double xy = double(t.getSigmaYX()) + hit.getSigYX();
+  const double yy = double(t.getSigmaY2()) + hit.getSigYY();
+  const double det = xx * yy - xy * xy;
+  const float chi = t.getPredictedChi2(hit);
+  if (!(xx > 0. && det > 0.) || !std::isfinite(det) || !std::isfinite(chi) || chi < 0.f ||
+      (limit > 0.f && chi > limit) || !t.update(hit) || !na6p::gsf::valid(t)) {
+    return false;
+  }
+  c.chi2[index] = chi;
+  c.logWeight -= .5 * (chi + std::log(det));
+  return true;
+}
+
+int normalize(Mixture& components, int n, double threshold)
+{
+  double peak = components[0].logWeight;
+  for (int i = 1; i < n; ++i) {
+    peak = std::max(peak, components[i].logWeight);
+  }
+  double total = 0.;
+  for (int i = 0; i < n; ++i) {
+    auto& c = components[i];
+    c.weight = std::exp(c.logWeight - peak);
+    total += c.weight;
+  }
+  int kept = 0;
+  double sum = 0.;
+  for (int i = 0; i < n; ++i) {
+    const auto& c = components[i];
+    if (c.weight > 0. && c.weight >= threshold * total) {
+      sum += c.weight;
+      if (kept != i) {
+        components[kept] = c;
+      }
+      ++kept;
+    }
+  }
+  for (int i = 0; i < kept; ++i) {
+    components[i].weight /= sum;
+    components[i].logWeight = std::log(components[i].weight);
+  }
+  return kept;
+}
+
+State collapse(const Mixture& components, int n)
+{
+  State out = components[0].state;
+  if (n == 1) {
+    return out;
+  }
+  double mean[5]{};
+  for (int k = 0; k < n; ++k) {
+    const auto& c = components[k];
+    for (int i = 0; i < 5; ++i) {
+      mean[i] += c.weight * c.state.getParam(i);
+    }
+  }
+  for (int i = 0; i < 5; ++i) {
+    out.setParam(i, mean[i]);
+    for (int j = 0; j <= i; ++j) {
+      double value = 0.;
+      for (int k = 0; k < n; ++k) {
+        const auto& c = components[k];
+        const double di = c.state.getParam(i) - mean[i];
+        const double dj = c.state.getParam(j) - mean[j];
+        value += c.weight * (c.state.getCovMatElem(i, j) + di * dj);
+      }
+      out.setCovMatElem(i, j, value);
+    }
+  }
+  return out;
+}
+} // namespace
+
+float NA6PFastTrackFitter::fitSeedInwardGSF(State& seed, int firstLayerAfterAbsorber)
+{
+  const auto& cfg = NA6PRecoParam::Instance();
+  const int count = cfg.mtGSFPlugMaxComponents;
+  const float minWeight = cfg.mtGSFPlugMinWeight;
+  mChi2Buffer.clear();
+  // Require at least two hits and two possible branches, within the fixed chi2 and component buffers.
+  // At least one normalized weight is >= 1/count, so it survives pruning.
+  if (mNClusters < 2 || mNClusters > NA6PTrack::kMaxLr || count < 2 || count > na6p::gsf::MaxBranches ||
+      !(minWeight >= 0.f && minWeight < 1.f / count)) {
+    return -1.f;
+  }
+  // With material corrections disabled, all paths use the same transport model. Run the inward KF.
+  if (mPropOpt.matCorr == Propagator::MatCorrType::USEMatCorrNONE) {
+    return fitSeed(seed, true, -1, false);
+  }
+  // Fit the downstream hits with a single component until the absorber crossing.
+  Mixture components{};
+  auto& initial = components[0];
+  initial.state = seed;
+  initial.state.setXYZ(getCluster(mMaxLayerWithCl)->getXYZ());
+  initial.state.resetCovariance(State::MaxErrSelRescale);
+  int n = 1, hits = 0;
+  bool afterAbsorber = mMaxLayerWithCl >= firstLayerAfterAbsorber;
+  auto* prop = Propagator::Instance();
+  auto opt = mPropOpt;
+  opt.linRef = nullptr;
+  for (int layer = mMaxLayerWithCl; layer >= mMinLayerWithCl; --layer) {
+    const auto* hit = getCluster(layer);
+    if (!hit) {
+      continue;
+    }
+    // At the first upstream hit, propagateGSF brings each material hypothesis to the hit plane.
+    const bool crossing = afterAbsorber && layer < firstLayerAfterAbsorber;
+    if (crossing) {
+      afterAbsorber = false;
+      auto paths = propagateGSF(components[0].state, hit->getZ());
+      n = paths.size;
+      // Fill backwards so every branch inherits the original downstream chi2 history.
+      for (int i = n - 1; i >= 0; --i) {
+        components[i] = components[0];
+        components[i].state = paths.data[i].state;
+        components[i].logWeight = std::log(paths.data[i].weight);
+      }
+    }
+    int survivors = 0;
+    for (int i = 0; i < n; ++i) {
+      auto& c = components[i];
+      if ((crossing || prop->propagateToZ(c.state, hit->getZ(), opt)) &&
+          update(c, *hit, hits, mMaxChi2Cl)) {
+        if (survivors != i) {
+          components[survivors] = c;
+        }
+        ++survivors;
+      }
+    }
+    if (!survivors) {
+      return -1.f;
+    }
+    // Each hit updates the branch likelihoods. Prune small posterior weights and renormalize.
+    n = normalize(components, survivors, minWeight);
+    if (!n) {
+      return -1.f;
+    }
+    ++hits;
+  }
+
+  // Include the spread between branch means in the fitted covariance.
+  auto result = collapse(components, n);
+  if ((mPropagateToPrimVert && mIsPrimVertSet && !prop->propagateToZ(result, mPrimVertZ, opt)) || !na6p::gsf::valid(result)) {
+    return -1.f;
+  }
+  seed = result;
+  // Use the final branch probabilities for every hit so later hits can resolve earlier ambiguities.
+  float total = 0.f;
+  for (int i = 0; i < hits; ++i) {
+    double chi = 0.;
+    for (int k = 0; k < n; ++k) {
+      chi += components[k].weight * components[k].chi2[i];
+    }
+    mChi2Buffer.push_back(chi);
+    total += mChi2Buffer.back();
+  }
+  return total;
 }

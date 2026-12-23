@@ -142,6 +142,7 @@ class NA6PTrackParCov : public NA6PTrackPar
   bool correctForMaterial(float x2x0, float xrho, float density, float atomicZ, float zOverA, NA6PTrackPar& linRef, bool anglecorr = false);
 
   void resetCovariance(float s2 = MaxErrSelRescale);
+  bool hasPositiveCovariance() { return isCovariancePositiveDefinite(mC); }
   void checkCovariance();
   std::string asString() const;
   void printCorr() const;
